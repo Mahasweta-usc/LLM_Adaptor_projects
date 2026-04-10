@@ -5,44 +5,12 @@
 2. [Privacy & Local Inference/Training](#2-privacy--local-inferencetraining)
 3. [Downloading Models from HuggingFace](#3-downloading-models-from-huggingface)
 4. [Multi-Node Training with SLURM](#4-multi-node-training-with-slurm)
-5. [End-to-End Workflow Summary](#5-end-to-end-workflow-summary)
+5. [Jupyter Lab on a SLURM Node (Windows)](#5-jupyter-lab-on-a-slurm-node-windows)
+6. [End-to-End Workflow Summary](#6-end-to-end-workflow-summary)
 
 ---
 
-## 1. SLURM Node Architecture
-
-### The Two Types of Nodes
-
-**Login / Head Node** (where your user directory lives)
-- The node you SSH into directly.
-- A shared gateway — everyone on the cluster lands here.
-- Has access to the shared filesystem (your home/user directory).
-- **Not** meant for running real computations.
-
-**Compute Nodes** (where jobs actually run)
-- The worker machines with real CPU cores, RAM, and GPUs.
-- Also mounted to the same shared filesystem — your files are visible there too.
-- SLURM schedules and dispatches work to these nodes.
-
-### Why You Can't Just Run Jobs on the Login Node
-
-1. **Resource fairness** — The login node is shared by all users simultaneously. Running a heavy job there degrades everyone's experience.
-2. **No resource allocation** — The login node isn't tracked by SLURM, so you can't request specific CPUs, memory, time limits, or GPUs.
-3. **No job management** — Without SLURM, you lose queuing, dependency chaining, accounting, and automatic requeue on failure.
-
-### The Key Insight: Your Files Are Everywhere
-
-Your user directory lives on a **shared parallel filesystem** (Lustre, GPFS, NFS, etc.). Both the login node and all compute nodes mount this same filesystem. When SLURM dispatches your job to a compute node, it can see all your scripts, data, and output files seamlessly — no manual copying needed.
-
-```
-You (SSH) → Login Node → [edit files, write scripts, submit jobs]
-                ↓  sbatch / srun
-           SLURM Scheduler
-                ↓
-           Compute Node → [reads your files, runs job, writes output back]
-```
-
-### Interactive Sessions
+## 1. Interactive Sessions
 
 For debugging or testing on a compute node directly:
 
@@ -236,7 +204,147 @@ This spins up an OpenAI-compatible REST API running entirely locally. Point your
 
 ---
 
-## 5. End-to-End Workflow Summary
+## 5. Jupyter Lab on a SLURM Node (Windows)
+
+The trick is **SSH port forwarding** — Jupyter runs on the compute node, and you tunnel it through the login node to your Windows browser.
+
+### Step 1: Create the SLURM Job Script
+
+Save this as `jupyter.sh` in your project directory:
+
+```bash
+#!/bin/bash
+#SBATCH --job-name=jupyter
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=32G
+#SBATCH --gres=gpu:1           # remove if you don't need a GPU
+#SBATCH --time=08:00:00
+#SBATCH --partition=gpu
+
+module load python/3.11        # adjust to your cluster's module names
+
+source /scratch/your_project/venv/bin/activate
+
+# Get the hostname of the compute node
+NODE=$(hostname)
+PORT=8888
+
+echo "============================================"
+echo "Compute node: $NODE"
+echo "Port:         $PORT"
+echo "============================================"
+
+# Start Jupyter — no browser, no token redirect, bound to all interfaces
+jupyter lab \
+    --no-browser \
+    --port=$PORT \
+    --ip=0.0.0.0 \
+    --NotebookApp.token='' \
+    --NotebookApp.password=''
+```
+
+Submit it:
+
+```bash
+sbatch jupyter.sh
+```
+
+### Step 2: Find Your Compute Node
+
+Once the job is running, check the output log:
+
+```bash
+cat slurm-<jobid>.out
+# Look for: "Compute node: gpu-node-07"
+```
+
+Or directly:
+
+```bash
+squeue -u $USER   # shows the node name in the NODELIST column
+```
+
+Note down the **node name** (e.g., `gpu-node-07`) and **port** (`8888`).
+
+### Step 3: Set Up SSH Tunnel on Windows
+
+You need to forward:
+```
+your browser (localhost:8888) → login node → compute node:8888
+```
+
+**Option A: Windows Terminal / PowerShell (OpenSSH, built into Windows 10/11)**
+
+```powershell
+ssh -N -L 8888:gpu-node-07:8888 your_username@hpc-login.your-institution.edu
+```
+
+- `-N` — don't execute a remote command, just tunnel
+- `-L 8888:gpu-node-07:8888` — forward local port 8888 through the login node to the compute node
+- Leave this terminal open for as long as you need Jupyter
+
+**Option B: MobaXterm (popular on Windows for HPC)**
+
+1. Go to **Tunneling** → **New SSH Tunnel**
+2. Fill in:
+   - **Forwarded port**: `8888`
+   - **SSH server**: `hpc-login.your-institution.edu`
+   - **SSH login**: `your_username`
+   - **Remote server**: `gpu-node-07`
+   - **Remote port**: `8888`
+3. Click Start
+
+**Option C: PuTTY**
+
+1. Go to **Connection → SSH → Tunnels**
+2. Source port: `8888`
+3. Destination: `gpu-node-07:8888`
+4. Click **Add**, then connect as normal
+
+### Step 4: Open in Browser
+
+With the tunnel running, navigate to:
+
+```
+http://localhost:8888
+```
+
+Jupyter Lab will load directly in your browser.
+
+### Avoiding Port Conflicts
+
+If port `8888` is already taken by another job or user, derive a unique port from your job ID:
+
+```bash
+# In your job script, replace the PORT line with:
+PORT=$(( 8888 + SLURM_JOB_ID % 1000 ))
+echo "Port: $PORT"   # check the log for the actual port used
+```
+
+Then use that port in your SSH tunnel command.
+
+### Jupyter Quick Reference
+
+```
+[Windows browser]       [Login Node]            [Compute Node]
+localhost:8888  <──SSH tunnel──>  hpc-login  <──internal──>  gpu-node-07:8888
+                                                                    │
+                                                              Jupyter Lab running
+```
+
+| Action | Command |
+|---|---|
+| Submit job | `sbatch jupyter.sh` |
+| Find node | `squeue -u $USER` |
+| Open tunnel | `ssh -N -L 8888:<node>:8888 user@login` |
+| Open browser | `http://localhost:8888` |
+| Cancel job | `scancel <jobid>` |
+
+---
+
+## 6. End-to-End Workflow Summary
 
 ```
 Step 1 — Download (login node)
@@ -261,3 +369,114 @@ Step 6 — Done
 ```
 
 The shared filesystem is what makes this seamless — every compute node reads the same model weights and data without any manual copying between machines.
+
+
+
+# Jupyter Lab via SSH Tunnel: Windows → Remote GPU Instance
+
+## Overview
+
+```
+Windows browser → localhost:8888
+        │
+    SSH tunnel
+        │
+Remote GPU instance → localhost:8888 → Jupyter
+```
+
+Your local port `8888` maps directly to port `8888` on the remote machine.
+No traffic is exposed publicly — Jupyter only listens on `127.0.0.1` on the remote side.
+
+---
+
+## Step 1: Start Jupyter on the Remote Instance
+
+SSH into your GPU machine and run:
+
+```bash
+pip install jupyterlab
+
+jupyter lab --no-browser --port=8888 --ip=127.0.0.1
+```
+
+Jupyter will print a URL with a token:
+```
+http://127.0.0.1:8888/lab?token=abc123...
+```
+
+Copy that token — you'll need it the first time you open the browser.
+
+---
+
+## Step 2: Open the SSH Tunnel on Windows
+
+In PowerShell or Windows Terminal:
+
+```powershell
+ssh -N -L 8888:localhost:8888 your_username@your.gpu.server.ip
+```
+
+- `-N` — tunnel only, no shell
+- `-L 8888:localhost:8888` — forward local port 8888 to port 8888 on the remote machine
+
+Leave this window open for as long as you need Jupyter.
+
+---
+
+## Step 3: Open in Browser
+
+```
+http://localhost:8888
+```
+
+Paste the token when prompted. Your browser will remember it after the first time.
+
+---
+
+## Convenience Tips
+
+### Save the connection in your SSH config
+
+On Windows, edit (or create) `C:\Users\you\.ssh\config`:
+
+```
+Host gpu-server
+    HostName your.gpu.server.ip
+    User your_username
+    LocalForward 8888 localhost:8888
+    IdentityFile C:\Users\you\.ssh\your_key.pem   # if using key-based auth
+```
+
+Then the tunnel becomes just:
+
+```powershell
+ssh -N gpu-server
+```
+
+### Combine the tunnel with an interactive shell
+
+Drop `-N` to get a shell and the tunnel in a single terminal window:
+
+```powershell
+ssh -L 8888:localhost:8888 your_username@your.gpu.server.ip
+```
+
+### If port 8888 is already in use locally
+
+Use any free port on your Windows machine:
+
+```powershell
+ssh -N -L 8889:localhost:8888 your_username@your.gpu.server.ip
+# Then open: http://localhost:8889
+```
+
+---
+
+## Quick Reference
+
+| Step | Command |
+|---|---|
+| Start Jupyter (remote) | `jupyter lab --no-browser --port=8888 --ip=127.0.0.1` |
+| Open tunnel (Windows) | `ssh -N -L 8888:localhost:8888 user@remote.ip` |
+| Open in browser | `http://localhost:8888` |
+| Stop tunnel | `Ctrl+C` in the PowerShell window |
